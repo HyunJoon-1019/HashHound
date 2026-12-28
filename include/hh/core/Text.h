@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <filesystem>
 #include <string>
 
 namespace hh {
@@ -39,6 +40,38 @@ inline std::string toValidUtf8(const std::string& text) {
         }
     }
     return out;
+}
+
+// 표시·보고서용 경로 문자열. NTFS의 짝 없는 서로게이트는 U+FFFD로 바꾸며 예외를 던지지 않는다.
+// (path::u8string()은 MSVC에서 그런 이름에 예외를 던진다.)
+inline std::string pathToUtf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const std::wstring& wide = path.native();
+    std::string out;
+    out.reserve(wide.size());
+    for (std::size_t i = 0; i < wide.size(); ++i) {
+        char32_t code = static_cast<char16_t>(wide[i]);
+        if (code >= 0xD800 && code <= 0xDFFF) {
+            const char32_t low = i + 1 < wide.size() ? static_cast<char16_t>(wide[i + 1]) : 0;
+            if (code <= 0xDBFF && low >= 0xDC00 && low <= 0xDFFF) {
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                ++i;
+            } else {
+                code = 0xFFFD;
+            }
+        }
+        if (code < 0x80) {
+            out += static_cast<char>(code);
+            continue;
+        }
+        const int extra = code < 0x800 ? 1 : code < 0x10000 ? 2 : 3;
+        out += static_cast<char>(((0xF00 >> (extra + 1)) & 0xFF) | (code >> (6 * extra)));
+        for (int k = extra - 1; k >= 0; --k) out += static_cast<char>(0x80 | ((code >> (6 * k)) & 0x3F));
+    }
+    return out;
+#else
+    return toValidUtf8(path.native());
+#endif
 }
 
 }  // namespace hh

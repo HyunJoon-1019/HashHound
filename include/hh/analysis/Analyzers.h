@@ -34,6 +34,13 @@ private:
     std::shared_ptr<const RuleSet> rules_;
 };
 
+// 디스크에 있는 Windows 실행 파일의 코드 서명. 서명 뒤 변조만 "의심"이고 나머지는 근거로만 남긴다.
+// 압축 안의 항목은 디스크에 풀지 않으므로 확인하지 않는다.
+class SignatureAnalyzer final : public IAnalyzer {
+public:
+    void analyze(const FileContext& context, ScanResult& result) const override;
+};
+
 // 내부를 아직 풀지 못하는 압축 형식(GZIP, CAB)을 "검사 불가"로 표시
 class ArchiveAnalyzer final : public IAnalyzer {
 public:

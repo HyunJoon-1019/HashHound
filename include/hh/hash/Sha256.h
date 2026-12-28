@@ -12,7 +12,7 @@ public:
     Sha256() noexcept;
     void update(const void* data, std::size_t length) noexcept;
     // 한 번만 호출한다. 결과는 소문자 16진수 64자.
-    std::string finishHex() noexcept;
+    std::string finishHex();
 
 private:
     void compress(const std::uint8_t* block) noexcept;

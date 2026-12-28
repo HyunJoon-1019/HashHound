@@ -1,6 +1,16 @@
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "hh/analysis/JavaRuntimeAnalyzer.h"
 #include "hh/core/Text.h"
@@ -9,7 +19,8 @@
 #include "hh/detect/FileTypeDetector.h"
 #include "hh/hash/Sha256.h"
 #include "hh/report/IReportWriter.h"
-#include "hh/scan/ScanEngine.h"
+#include "hh/platform/CodeSignature.h"
+#include "hh/scan/ParallelScanner.h"
 #include "hh/update/HashListImporter.h"
 #include "hh/update/UpdatePackage.h"
 #include "monocypher-ed25519.h"
@@ -102,7 +113,7 @@ int main() {
 
     std::vector<hh::ScanResult> results;
     std::atomic_bool cancel{false};
-    engine.scan({root}, [&](hh::ScanResult&& r) { results.push_back(std::move(r)); }, cancel);
+    hh::ParallelScanner(engine, 1).scan({root}, [&](hh::ScanResult&& r) { results.push_back(std::move(r)); }, cancel);
     CHECK(results.size() == 4);
 
     const auto clean = put(root / "clean.zip", zipOf({{"a.txt", "hello"}}));
@@ -247,6 +258,9 @@ int main() {
         CHECK(fs::exists(root / "signed.bak"));
         put(folder / "known_bad_sha256.txt", "changed\n");
         CHECK(!hh::loadInstalledUpdate(folder, key, error) && !error.empty());
+        // 데이터 파일이 손상되어도 설치된 버전보다 낮은 것으로 되돌릴 수 없다.
+        const auto older = manifestFor("1", "known_bad_sha256.txt");
+        CHECK(!hh::installUpdate(older, signText(older), contents, folder, key, error));
         CHECK(hh::parsePublicKey("# c\n" + std::string(64, 'a') + "\r\n").has_value());
         CHECK(!hh::parsePublicKey("abc").has_value());
     }
@@ -286,6 +300,107 @@ int main() {
         const auto zipped = withRules.scanFile(put(root / "m.zip", zipOf({{"a.txt", "HH-TEST-MARKER"}})),
                                                [&](hh::ScanResult&& child) { inside.push_back(std::move(child)); });
         CHECK(zipped.verdict == hh::Verdict::Suspicious && inside.size() == 1);
+    }
+
+    // 병렬 검사: 스레드 수와 관계없이 같은 결과가 나와야 한다.
+    {
+        const auto many = root / "many";
+        fs::create_directories(many);
+        for (int i = 0; i < 200; ++i) put(many / ("f" + std::to_string(i)), i % 10 == 0 ? "abc" : std::to_string(i));
+        put(many / "pack.zip", zipOf({{"x.bin", "abc"}, {"y.txt", "y"}}));
+        const auto collect = [&](unsigned threads) {
+            std::vector<std::string> lines;
+            const std::atomic_bool keep{false};
+            hh::ParallelScanner(engine, threads).scan(
+                {many},
+                [&](hh::ScanResult&& r) {
+                    lines.push_back(r.path.u8string() + '|' + std::to_string(static_cast<int>(r.verdict)));
+                },
+                keep);
+            std::sort(lines.begin(), lines.end());
+            return lines;
+        };
+        const auto single = collect(1);
+        CHECK(single.size() == 202 && collect(4) == single);
+        CHECK(hh::ParallelScanner(engine, 99).threads() == hh::ParallelScanner::kMaxThreads);
+
+        std::atomic_bool stop{false};
+        std::size_t seen = 0;
+        hh::ParallelScanner(engine, 4).scan({many}, [&](hh::ScanResult&&) { ++seen, stop = true; }, stop);
+        CHECK(seen >= 1 && seen < 202);
+
+        // 작업 스레드의 예외는 호출자에게 전달되어야 한다.
+        bool thrown = false;
+        const std::atomic_bool keep{false};
+        try {
+            hh::ParallelScanner(engine, 4).scan(
+                {many}, [](hh::ScanResult&&) { throw std::runtime_error("sink"); }, keep);
+        } catch (const std::runtime_error&) {
+            thrown = true;
+        }
+        CHECK(thrown);
+    }
+
+    // 리뷰에서 찾은 문제들의 회귀 시험
+    {
+        // 디렉터리 속성을 붙인 항목도 내용을 검사해야 한다.
+        auto disguised = zipOf({{"evil.bin", "abc"}});
+        const auto central = disguised.find("PK\x01\x02");
+        CHECK(central != std::string::npos);
+        disguised[central + 38] = 0x10;
+        std::vector<hh::ScanResult> inside;
+        const auto outer = engine.scanFile(put(root / "dirattr.zip", disguised),
+                                           [&](hh::ScanResult&& r) { inside.push_back(std::move(r)); });
+        CHECK(outer.verdict == hh::Verdict::KnownMalicious && inside.size() == 1);
+
+        hh::HashList withBom;
+        std::istringstream bom("\xEF\xBB\xBF" + sha("abc") + " Bom\n");
+        CHECK(withBom.load(bom) == 1);
+
+        const auto unreadable = root / "audit-dir";
+        fs::create_directories(unreadable);
+        hh::AuditLog broken(unreadable);
+        CHECK(!broken.verify().readable && !broken.verify().intact);
+        CHECK(!broken.append({"t", "a", "b", "c"}));
+
+        hh::QuarantineStore vault(root / "vault2");
+        const auto item = put(root / "item.bin", "abc");
+        CHECK(vault.quarantine(item, sha("abc"), "t", "r").ok);
+        put(item, "newer");
+        CHECK(!vault.restore(vault.list().front().id).ok);
+        std::ifstream in(item, std::ios::binary);
+        CHECK(std::string(std::istreambuf_iterator<char>(in), {}) == "newer");
+
+#ifndef _WIN32
+        const auto linked = root / "linked";
+        fs::create_directories(linked);
+        fs::create_symlink(item, linked / "link");
+        std::vector<hh::ScanResult> skipped;
+        const std::atomic_bool keep{false};
+        hh::ParallelScanner(engine, 2).scan({linked}, [&](hh::ScanResult&& r) { skipped.push_back(std::move(r)); }, keep);
+        CHECK(skipped.size() == 1 && skipped[0].verdict == hh::Verdict::Unscannable);
+        CHECK(hh::checkSignature(item) == hh::SignatureState::Unsupported);
+#else
+        // 서명이 없는 실행 파일(시험 프로그램 자신)
+        wchar_t self[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        CHECK(hh::checkSignature(self) == hh::SignatureState::Absent);
+        // 포함 서명이 있는 시스템 파일을 고치면 변조로 판정해야 한다.
+        const fs::path runtime = L"C:\\Windows\\System32\\vcruntime140.dll";
+        if (fs::exists(runtime) && hh::checkSignature(runtime) == hh::SignatureState::Valid) {
+            const auto copy = root / "tampered.dll";
+            fs::copy_file(runtime, copy);
+            {
+                std::fstream edit(copy, std::ios::in | std::ios::out | std::ios::binary);
+                edit.seekg(0x600);
+                const char original = static_cast<char>(edit.get());
+                edit.seekp(0x600);
+                edit.put(static_cast<char>(original ^ 0x5A));
+            }
+            CHECK(hh::checkSignature(copy) == hh::SignatureState::Tampered);
+            CHECK(engine.scanFile(copy).verdict == hh::Verdict::Suspicious);
+        }
+#endif
     }
 
     fs::remove_all(root);
