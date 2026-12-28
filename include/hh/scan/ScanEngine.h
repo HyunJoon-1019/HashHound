@@ -7,11 +7,14 @@
 
 #include "hh/analysis/HashList.h"
 #include "hh/analysis/IAnalyzer.h"
+#include "hh/analysis/RuleSet.h"
 #include "hh/scan/ScanOptions.h"
 
 namespace hh {
 
 using ResultSink = std::function<void(ScanResult&&)>;
+// 파일 하나를 검사하기 직전에 불린다.
+using ProgressSink = std::function<void(const std::filesystem::path&)>;
 
 // 순회와 분석기 실행만 담당한다. 판정 규칙은 각 분석기에 있다.
 class ScanEngine {
@@ -24,16 +27,18 @@ public:
     ScanResult scanFile(const std::filesystem::path& file, const ResultSink& sink = {},
                         const std::atomic_bool* cancel = nullptr) const;
     void scan(const std::vector<std::filesystem::path>& roots, const ResultSink& sink,
-              const std::atomic_bool& cancel) const;
+              const std::atomic_bool& cancel,
+              const ProgressSink& progress = {}) const;
 
 private:
-    void runAnalyzers(ScanResult& result, const std::string& header) const;
+    void runAnalyzers(ScanResult& result, const std::string& header, const std::string* content = nullptr) const;
 
     std::vector<std::unique_ptr<IAnalyzer>> analyzers_;
     ScanOptions options_;
 };
 
 // 기본 분석기 구성
-ScanEngine makeDefaultEngine(std::shared_ptr<const HashList> hashList);
+ScanEngine makeDefaultEngine(std::shared_ptr<const HashList> hashList,
+                             std::shared_ptr<const RuleSet> rules = nullptr);
 
 }  // namespace hh

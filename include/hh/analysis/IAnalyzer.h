@@ -9,6 +9,8 @@ namespace hh {
 struct FileContext {
     const std::filesystem::path& path;
     const std::string& header;  // 파일 앞부분(최대 64KiB)
+    // 압축 내부 항목이면 전체 내용. 디스크의 파일이면 nullptr이고 path로 읽는다.
+    const std::string* content = nullptr;
 };
 
 // 검사 항목 하나 = 구현 클래스 하나. 새 검사는 이 인터페이스만 구현해 등록한다.

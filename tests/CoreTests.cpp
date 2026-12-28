@@ -48,6 +48,17 @@ static std::string zipOf(const std::vector<std::pair<std::string, std::string>>&
     return out;
 }
 
+static std::string bytes(const std::string& hex) {
+    std::string out;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2) out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
+    return out;
+}
+
+// 7z: docs/report.pdf.exe, plain.txt
+static const char* kSevenZip = "377abcaf271c00044022364394000000000000001600000000000000743075dd0100094d5a2066616b656f6e6500e00094007e5d0000813307ae0fcec75c81090a900f5e71b9e029b5641dbca0e5c007520328d57868ca7197fec141b3bcf360a62611e1bb5254308365165b97dd3a12e729ac96ed2c03d45c212d2af98482082a66b25551e8c2924243a6d07ff5fdffc597628d54d2b70f424ac00adf4542d82405e178d1264f9e8dfadfc0b2730d72cb00000017060e0109808600070b010001212101180c80950000";
+// 같은 내용을 암호로 잠근 7z
+static const char* kLockedSevenZip = "377abcaf271c000432da9ce1ae000000000000001600000000000000136d0e9cb718a9188be8808f3cfd805cbe5d5f37e000a800965d0000813307ae0fcef3724ad4a49b84e054dccb1e6a9eeb81e39b9f80a15ddcdd198c885904c496df6ab00df0184d3caa515bc78f616265d9ba354905ca8fe68607b9f500d381b55b2151775a2ba7171735f565170d5ca1de38ea16ae406fe75468998caa5577e5f384ce920ec0e7c10e10700f701f3feff1f797614f19891d995662c6290fd5252f36872f94fca92ff62734f275000000001706100109809e00070b010001212101180c80a90000";
+
 int main() {
     CHECK(sha("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     CHECK(sha("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
@@ -238,6 +249,43 @@ int main() {
         CHECK(!hh::loadInstalledUpdate(folder, key, error) && !error.empty());
         CHECK(hh::parsePublicKey("# c\n" + std::string(64, 'a') + "\r\n").has_value());
         CHECK(!hh::parsePublicKey("abc").has_value());
+    }
+
+    // 7z 내부 검사
+    {
+        const auto seven = bytes(kSevenZip);
+        std::vector<hh::ScanResult> found;
+        const auto sink = [&](hh::ScanResult&& child) { found.push_back(std::move(child)); };
+        const auto plain = engine.scanFile(put(root / "a.7z", seven), sink);
+        CHECK(plain.type == hh::FileType::SevenZip && plain.verdict == hh::Verdict::Suspicious);
+        CHECK(found.size() == 1 && found[0].path.u8string().find("report.pdf.exe") != std::string::npos);
+
+        found.clear();
+        const auto nested = engine.scanFile(put(root / "n.zip", zipOf({{"inner.7z", seven}})), sink);
+        CHECK(nested.verdict == hh::Verdict::Suspicious && !found.empty());
+
+        const auto locked = engine.scanFile(put(root / "locked.7z", bytes(kLockedSevenZip)));
+        CHECK(locked.verdict == hh::Verdict::Unscannable);
+        const auto cut = engine.scanFile(put(root / "cut.7z", seven.substr(0, seven.size() / 2)));
+        CHECK(cut.verdict == hh::Verdict::Unscannable);
+    }
+
+    // YARA 규칙
+    {
+        std::string error;
+        const auto rules = hh::RuleSet::compile(
+            {{"test", "rule Marker { strings: $a = \"HH-TEST-MARKER\" condition: $a }"}}, error);
+        CHECK(rules && rules->count() == 1 && error.empty());
+        CHECK(!hh::RuleSet::compile({{"test", "rule Broken {"}}, error) && !error.empty());
+        CHECK(!hh::RuleSet::compile({{"test", "include \"other.yar\""}}, error));
+        const auto withRules = hh::makeDefaultEngine(list, rules);
+        const auto hit = withRules.scanFile(put(root / "marked.txt", "xx HH-TEST-MARKER xx"));
+        CHECK(hit.verdict == hh::Verdict::Suspicious);
+        CHECK(withRules.scanFile(put(root / "clean.txt", "nothing")).verdict == hh::Verdict::NotFound);
+        std::vector<hh::ScanResult> inside;
+        const auto zipped = withRules.scanFile(put(root / "m.zip", zipOf({{"a.txt", "HH-TEST-MARKER"}})),
+                                               [&](hh::ScanResult&& child) { inside.push_back(std::move(child)); });
+        CHECK(zipped.verdict == hh::Verdict::Suspicious && inside.size() == 1);
     }
 
     fs::remove_all(root);

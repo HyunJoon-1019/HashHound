@@ -4,6 +4,7 @@
 
 #include "hh/analysis/HashList.h"
 #include "hh/analysis/IAnalyzer.h"
+#include "hh/analysis/RuleSet.h"
 
 namespace hh {
 
@@ -23,7 +24,17 @@ public:
     void analyze(const FileContext& context, ScanResult& result) const override;
 };
 
-// 내부를 아직 풀지 못하는 압축 형식(7z, RAR 등)을 "검사 불가"로 표시
+// YARA 규칙에 걸리면 "의심". 규칙 이름을 근거로 남긴다.
+class YaraAnalyzer final : public IAnalyzer {
+public:
+    explicit YaraAnalyzer(std::shared_ptr<const RuleSet> rules) : rules_(std::move(rules)) {}
+    void analyze(const FileContext& context, ScanResult& result) const override;
+
+private:
+    std::shared_ptr<const RuleSet> rules_;
+};
+
+// 내부를 아직 풀지 못하는 압축 형식(GZIP, CAB)을 "검사 불가"로 표시
 class ArchiveAnalyzer final : public IAnalyzer {
 public:
     void analyze(const FileContext& context, ScanResult& result) const override;
