@@ -1,0 +1,246 @@
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+#include "hh/analysis/JavaRuntimeAnalyzer.h"
+#include "hh/core/Text.h"
+#include "hh/audit/AuditLog.h"
+#include "hh/quarantine/QuarantineStore.h"
+#include "hh/detect/FileTypeDetector.h"
+#include "hh/hash/Sha256.h"
+#include "hh/report/IReportWriter.h"
+#include "hh/scan/ScanEngine.h"
+#include "hh/update/HashListImporter.h"
+#include "hh/update/UpdatePackage.h"
+#include "monocypher-ed25519.h"
+#include "miniz.h"
+
+namespace fs = std::filesystem;
+
+static int failures = 0;
+#define CHECK(expr) \
+    do { if (!(expr)) { ++failures; std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #expr); } } while (false)
+
+static std::string sha(const std::string& text) {
+    hh::Sha256 hash;
+    hash.update(text.data(), text.size());
+    return hash.finishHex();
+}
+
+static fs::path put(const fs::path& file, const std::string& content) {
+    std::ofstream(file, std::ios::binary) << content;
+    return file;
+}
+
+// 메모리에서 ZIP을 만든다.
+static std::string zipOf(const std::vector<std::pair<std::string, std::string>>& entries) {
+    mz_zip_archive zip{};
+    mz_zip_writer_init_heap(&zip, 0, 0);
+    for (const auto& [name, data] : entries) {
+        mz_zip_writer_add_mem(&zip, name.c_str(), data.data(), data.size(), MZ_BEST_SPEED);
+    }
+    void* buffer = nullptr;
+    size_t size = 0;
+    mz_zip_writer_finalize_heap_archive(&zip, &buffer, &size);
+    std::string out(static_cast<const char*>(buffer), size);
+    mz_zip_writer_end(&zip);
+    mz_free(buffer);
+    return out;
+}
+
+int main() {
+    CHECK(sha("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(sha("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(sha("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    CHECK(sha(std::string(1000000, 'a')) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+
+    CHECK(hh::detectFileType("MZ\x90") == hh::FileType::PortableExecutable);
+    CHECK(hh::detectFileType("plain") == hh::FileType::Unknown);
+
+    const auto affected = [](const char* v) { return hh::matchCve2026_114938(*hh::parseJavaVersion(v)).affected; };
+    CHECK(!affected("17.0.5"));
+    CHECK(affected("17.0.6"));
+    CHECK(affected("17.0.21"));
+    CHECK(!affected("17.0.21.1"));
+    CHECK(affected("21.0.13"));
+    CHECK(!affected("21.0.13.1"));
+    CHECK(affected("22.0.2"));
+    CHECK(!affected("11.0.25"));
+    CHECK(!affected("1.8.0_402"));
+    CHECK(!hh::parseJavaVersion("abc"));
+
+    const auto root = fs::temp_directory_path() / "hashhound-tests";
+    fs::remove_all(root);
+    fs::create_directories(root / "jdk");
+    put(root / "known.bin", "abc");
+    put(root / "invoice.pdf.exe", "MZ....");
+    put(root / "data.zip", std::string("PK\x03\x04", 4));
+    put(root / "jdk" / "release", "JAVA_VERSION=\"21.0.2\"\nOS_ARCH=\"x86_64\"\n");
+
+    auto list = std::make_shared<hh::HashList>();
+    std::istringstream lines("# comment\nnot-a-hash x\n" + sha("abc") + " Test.Sample\n");
+    CHECK(list->load(lines) == 1);
+    const auto engine = hh::makeDefaultEngine(list);
+
+    CHECK(engine.scanFile(root / "known.bin").verdict == hh::Verdict::KnownMalicious);
+    CHECK(engine.scanFile(root / "invoice.pdf.exe").verdict == hh::Verdict::Suspicious);
+    CHECK(engine.scanFile(root / "data.zip").verdict == hh::Verdict::Unscannable);
+    CHECK(engine.scanFile(root / "jdk" / "release").cves.size() == 1);
+    CHECK(engine.scanFile(root / "missing").verdict == hh::Verdict::Unscannable);
+
+    std::vector<hh::ScanResult> results;
+    std::atomic_bool cancel{false};
+    engine.scan({root}, [&](hh::ScanResult&& r) { results.push_back(std::move(r)); }, cancel);
+    CHECK(results.size() == 4);
+
+    const auto clean = put(root / "clean.zip", zipOf({{"a.txt", "hello"}}));
+    CHECK(engine.scanFile(clean).verdict == hh::Verdict::NotFound);
+
+    const auto nested = put(root / "nested.zip", zipOf({{"inner.zip", zipOf({{"x.bin", "abc"}})},
+                                                       {"\xC7\xD1.pdf.exe", "MZ"}}));
+    std::vector<hh::ScanResult> children;
+    const auto parent = engine.scanFile(nested, [&](hh::ScanResult&& r) { children.push_back(std::move(r)); });
+    CHECK(parent.verdict == hh::Verdict::KnownMalicious);
+    CHECK(children.size() == 2);
+    CHECK(children.size() == 2 && children[0].verdict == hh::Verdict::KnownMalicious);
+    CHECK(hh::toValidUtf8("\xC7\xD1") == "??");
+    CHECK(hh::toValidUtf8("한글") == "한글");
+
+    hh::QuarantineStore store(root / "vault");
+    const auto victim = put(root / "victim.bin", "abc");
+    CHECK(!store.quarantine(victim, sha("changed"), "t", "r").ok);
+    CHECK(fs::exists(victim));
+    CHECK(store.quarantine(victim, sha("abc"), "t", "r\twith tab").ok);
+    CHECK(!fs::exists(victim));
+    CHECK(store.list().size() == 1);
+    put(victim, "someone else");
+    CHECK(!store.restore(store.list().front().id).ok);
+    fs::remove(victim);
+    CHECK(store.restore(store.list().front().id).ok);
+    CHECK(store.list().empty());
+    CHECK(engine.scanFile(victim).sha256 == sha("abc"));
+
+    const auto logFile = root / "audit.log";
+    hh::AuditLog log(logFile);
+    CHECK(log.append({"t1", "scan", "a\tb", "d\nd"}));
+    CHECK(log.append({"t2", "restore", "x", ""}));
+    CHECK(log.append({"t3", "purge", "y", ""}));
+    CHECK(log.entries().size() == 3 && log.entries()[0].target == "a\tb");
+    CHECK(log.verify().intact);
+    std::string text;
+    {
+        std::ifstream in(logFile, std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    text.replace(text.find("restore"), 7, "removed");
+    put(logFile, text);
+    CHECK(!log.verify().intact && log.verify().brokenLine == 2);
+
+    std::ostringstream report;
+    hh::MarkdownReportWriter{}.write(report, {"now", list->size(), false}, results);
+    CHECK(report.str().find("CVE-2026-114938") != std::string::npos);
+
+    // docx/xlsx: 유효한 ZIP이어야 하고, 파일 이름은 XML로 해석되지 않아야 한다.
+    {
+        std::vector<hh::ScanResult> sample(1);
+        sample[0].path = fs::u8path("=cmd<a>&\x01.exe");
+        sample[0].flag(hh::Verdict::Suspicious, "test", "d\"q\"");
+        const hh::DocxReportWriter docx;
+        const hh::XlsxReportWriter xlsx;
+        const std::pair<const hh::IReportWriter*, const char*> writers[] = {{&docx, "word/document.xml"},
+                                                                          {&xlsx, "xl/worksheets/sheet2.xml"}};
+        for (const auto& [writer, part] : writers) {
+            std::ostringstream out(std::ios::binary);
+            writer->write(out, {"now", 1, false}, sample);
+            const auto bytes = out.str();
+            mz_zip_archive zip{};
+            CHECK(mz_zip_reader_init_mem(&zip, bytes.data(), bytes.size(), 0));
+            size_t size = 0;
+            void* data = mz_zip_reader_extract_file_to_heap(&zip, part, &size, 0);
+            CHECK(data != nullptr);
+            const std::string content(static_cast<const char*>(data ? data : ""), size);
+            CHECK(content.find("=cmd&lt;a&gt;&amp;?.exe") != std::string::npos);
+            CHECK(content.find("<f>") == std::string::npos);
+            mz_free(data);
+            mz_zip_reader_end(&zip);
+        }
+    }
+
+    // 검사 범위 옵션: 건너뛴 것은 "검사 불가"로 남아야 한다.
+    const auto zipped = put(root / "opt.zip", zipOf({{"a.txt", "sample"}}));
+    auto limited = hh::makeDefaultEngine(list);
+    hh::ScanOptions options;
+    options.inspectArchives = false;
+    limited.setOptions(options);
+    CHECK(limited.scanFile(zipped).verdict == hh::Verdict::Unscannable);
+    options = {};
+    options.maxFileBytes = 2;
+    limited.setOptions(options);
+    CHECK(limited.scanFile(victim).verdict == hh::Verdict::Unscannable);
+
+    // 해시 목록 가져오기
+    const auto source = put(root / "new.txt", "# c\n" + sha("one") + " One\nbroken line\n" + sha("two") + " Two\r\n");
+    const auto userList = root / "user.txt";
+    hh::HashList current;
+    const auto preview = hh::previewImport(source, current);
+    CHECK(preview.error.empty() && preview.valid == 2 && preview.added == 2 && preview.skipped == 1);
+    std::string importError;
+    CHECK(hh::importHashList(source, userList, importError));
+    CHECK(hh::importHashList(put(root / "more.txt", sha("three") + " Three\n"), userList, importError));
+    hh::HashList merged;
+    CHECK(merged.loadFile(userList) == 3);
+    CHECK(fs::exists(root / "user.txt.bak"));
+    CHECK(!hh::importHashList(put(root / "bad.txt", "nothing here\n"), userList, importError));
+    hh::HashList untouched;
+    CHECK(untouched.loadFile(userList) == 3);
+
+    // 서명된 업데이트
+    {
+        std::uint8_t seed[32] = {1, 2, 3};
+        std::uint8_t secret[64];
+        hh::PublicKey key{};
+        crypto_ed25519_key_pair(secret, key.data(), seed);
+        const auto signText = [&](const std::string& text) {
+            std::string signature(64, '\0');
+            crypto_ed25519_sign(reinterpret_cast<std::uint8_t*>(signature.data()), secret,
+                                reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+            return signature;
+        };
+        const std::string data = sha("one") + " One\n";
+        const auto manifestFor = [&](const std::string& version, const std::string& name) {
+            return "hashhound-update 1\nversion " + version + "\nfile " + name + ' ' + std::to_string(data.size()) +
+                   ' ' + sha(data) + '\n';
+        };
+        const auto folder = root / "signed";
+        const auto manifest = manifestFor("2", "known_bad_sha256.txt");
+        const std::map<std::string, std::string> contents{{"known_bad_sha256.txt", data}};
+        std::string error;
+        CHECK(!hh::loadInstalledUpdate(folder, key, error) && error.empty());
+        CHECK(hh::installUpdate(manifest, signText(manifest), contents, folder, key, error));
+        CHECK(hh::loadInstalledUpdate(folder, key, error).has_value());
+        CHECK(!hh::installUpdate(manifest, signText(manifest), contents, folder, key, error));  // 같은 버전
+
+        const auto newer = manifestFor("3", "known_bad_sha256.txt");
+        auto badSignature = signText(newer);
+        badSignature[0] = static_cast<char>(badSignature[0] ^ 1);
+        CHECK(!hh::installUpdate(newer, badSignature, contents, folder, key, error));
+        CHECK(!hh::installUpdate(newer, signText(newer), {{"known_bad_sha256.txt", data + "x"}}, folder, key, error));
+        const auto traversal = manifestFor("4", "../evil.txt");
+        CHECK(!hh::installUpdate(traversal, signText(traversal), {{"../evil.txt", data}}, folder, key, error));
+        hh::PublicKey other = key;
+        other[0] ^= 1;
+        CHECK(!hh::loadInstalledUpdate(folder, other, error) && !error.empty());
+
+        CHECK(hh::installUpdate(newer, signText(newer), contents, folder, key, error));
+        CHECK(fs::exists(root / "signed.bak"));
+        put(folder / "known_bad_sha256.txt", "changed\n");
+        CHECK(!hh::loadInstalledUpdate(folder, key, error) && !error.empty());
+        CHECK(hh::parsePublicKey("# c\n" + std::string(64, 'a') + "\r\n").has_value());
+        CHECK(!hh::parsePublicKey("abc").has_value());
+    }
+
+    fs::remove_all(root);
+    std::printf(failures == 0 ? "All tests passed\n" : "%d test(s) failed\n", failures);
+    return failures == 0 ? 0 : 1;
+}

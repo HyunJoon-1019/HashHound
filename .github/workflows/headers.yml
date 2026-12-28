@@ -1,0 +1,39 @@
+name: Headers
+
+# 이 저장소는 포트폴리오 공개용이라 구현부(src/)가 빠져 있다.
+# 빌드 대신, 공개한 헤더가 각자 단독으로 컴파일되는지 검사한다.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  self-containment:
+    name: Header self-containment (C++17)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile every public header on its own
+        run: |
+          set -u
+          fail=0
+          total=0
+          for h in $(cd include && find . -name '*.h' | sed 's|^\./||' | sort); do
+            # 같은 헤더를 두 번 포함해 include guard 까지 함께 검증
+            printf '#include "%s"\n#include "%s"\nint main(){return 0;}\n' "$h" "$h" > tu.cpp
+            total=$((total+1))
+            if g++ -std=c++17 tu.cpp -Iinclude -Wall -Wextra -fsyntax-only 2> err.log; then
+              echo "  ok    $h"
+            else
+              echo "  FAIL  $h"
+              sed 's/^/          /' err.log
+              fail=1
+            fi
+          done
+          rm -f tu.cpp err.log
+          echo "---"
+          echo "검사한 헤더: $total"
+          exit $fail
